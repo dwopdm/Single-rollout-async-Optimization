@@ -283,6 +283,8 @@ def test_state_tbrm_loss_gradient_only_sampled_logits_with_stopgrad_future(packe
         tbrm_u_ref=ref_u.detach(),
         tbrm_v_reward=anchor_2d,
         sao_v_target=target_2d,
+        prox_logp=logp.detach(),
+        tbrm_u_prox=u.detach(),
     )
 
     if packed:
@@ -292,6 +294,8 @@ def test_state_tbrm_loss_gradient_only_sampled_logits_with_stopgrad_future(packe
             tbrm_u_ref=ref_u.flatten(),
             tbrm_v_reward=anchor_2d.flatten(),
             sao_v_target=target_2d.flatten(),
+            prox_logp=logp.flatten().detach(),
+            tbrm_u_prox=u.flatten().detach(),
             cu_seqlens=torch.tensor([0, 4, 8], dtype=torch.int32),
         )
         out = sao_state_tbrm_loss(
@@ -337,3 +341,41 @@ def test_state_tbrm_loss_gradient_only_sampled_logits_with_stopgrad_future(packe
     torch.testing.assert_close(
         logits_2d.grad, expected_grad, rtol=1e-5, atol=1e-6
     )
+
+
+def test_state_tbrm_loss_clips_logit_delta_relative_to_old_logit():
+    beta = 1.0
+    mask = torch.tensor([[1, 1]], dtype=torch.bool)
+    logits = torch.zeros(1, 2, 5, requires_grad=True)
+    labels = torch.tensor([[0, 1]], dtype=torch.long)
+    logp = logits.log_softmax(-1).gather(-1, labels[..., None]).squeeze(-1)
+    u = logits.logsumexp(-1)
+    ref_logits = torch.zeros_like(logits.detach())
+    ref_logp = ref_logits.log_softmax(-1).gather(-1, labels[..., None]).squeeze(-1)
+    ref_u = ref_logits.logsumexp(-1)
+    # old action logit is -2 (all logits zero => z_new=0, delta=+2)
+    old_z = torch.tensor([[-2.0, -2.0]])
+    old_u = torch.zeros_like(old_z)
+    data = dict(
+        loss_mask=mask,
+        ref_logp=ref_logp,
+        tbrm_u_ref=ref_u,
+        tbrm_v_reward=torch.zeros(1, 2),
+        sao_v_target=torch.full((1, 2), 5.0),  # target far above clip band
+        prox_logp=old_z - old_u,
+        tbrm_u_prox=old_u,
+    )
+    loss, stats = sao_state_tbrm_loss(
+        logp, u, data, beta=beta, logit_clip=0.5
+    )
+    # current z=0, old=-2 -> clipped z=-1.5; target=5 =>
+    # unclipped residual -5 (loss 12.5), clipped residual -6.5 (loss 21.125).
+    expected_loss = 0.5 * 6.5**2
+    torch.testing.assert_close(loss, torch.tensor(expected_loss))
+    assert stats["clamped_mask"].tolist() == [[True, True]]
+    assert stats["clip_mask"].tolist() == [[True, True]]
+    loss.backward()
+    # clipped branch is constant in z_new beyond the band: zero gradient.
+    assert torch.count_nonzero(logits.grad) == 0
+    with pytest.raises(ValueError, match="logit_clip"):
+        sao_state_tbrm_loss(logp, u, data, beta=beta, logit_clip=0.0)

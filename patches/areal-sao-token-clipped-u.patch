@@ -14,7 +14,7 @@
      suffix_tbrm_loss,
  )
  
-@@ -161,6 +165,21 @@
+@@ -161,6 +165,22 @@
              f"  reward_norm: {config.reward_norm if config.reward_norm else 'DISABLED (None)'}"
          )
          logger.info(f"  eps_clip: {config.eps_clip}")
@@ -31,12 +31,13 @@
 +        if getattr(config, "sao_token_state_tbrm", False):
 +            logger.info(
 +                "  sao_token_state_tbrm: True "
-+                f"updates={config.sao_state_tbrm_updates}"
++                f"updates={config.sao_state_tbrm_updates} "
++                f"logit_clip={config.sao_state_logit_clip}"
 +            )
          logger.info("=" * 70)
  
      @trace_perf("ppo_actor.compute_logp", category="compute")
-@@ -258,7 +277,15 @@
+@@ -258,7 +278,15 @@
              attention = data["attention_mask"].bool()
              loss_mask[:, :-1] *= attention[:, :-1] & attention[:, 1:]
              loss_mask[:, -1] = 0
@@ -53,7 +54,7 @@
                  data, self.value_model, loss_mask, reward_score, beta=self.kl_ctl
              ))
              data["loss_mask"] = loss_mask
-@@ -379,13 +406,26 @@
+@@ -379,13 +407,26 @@
              final_reward=data["tot_rewards"],
          )
          if self.config.sao_token:
@@ -87,7 +88,7 @@
          stats_tracker.stat(**stats, denominator="n_valid_tokens")
  
          prompt_lens = data["attention_mask"].sum(-1) - data["loss_mask"].sum(-1)
-@@ -400,6 +440,26 @@
+@@ -400,6 +441,27 @@
              mask_no_eos_with_zero=self.config.mask_no_eos_with_zero,
              eps_clip=self.config.eps_clip,
          )
@@ -110,11 +111,12 @@
 +            scalars.update(
 +                sao_token_state_tbrm=1.0,
 +                sao_state_tbrm_updates=int(self.config.sao_state_tbrm_updates),
++                sao_state_logit_clip=float(self.config.sao_state_logit_clip),
 +            )
          if self.config.c_clip is not None:
              scalars["c_clip"] = self.config.c_clip
              scalars["use_dual_clip"] = 1
-@@ -434,6 +494,73 @@
+@@ -434,6 +496,80 @@
              # Get current version for proximal approximation metrics
              current_version = self.engine.get_version()
  
@@ -127,6 +129,13 @@
 +                            loss_fn=functools.partial(
 +                                sao_state_tbrm_only_loss_fn,
 +                                beta=self.kl_ctl,
++                                logit_clip=float(
++                                    getattr(
++                                        self.config,
++                                        "sao_state_logit_clip",
++                                        1.0,
++                                    )
++                                ),
 +                                stats_prefix=f"sao_state_tbrm_u{k}",
 +                            ),
 +                            loss_weight_fn=lambda x: x["loss_mask"].count_nonzero(),
@@ -188,7 +197,7 @@
              for mb in mb_inputs.mbs:
                  train_stat = self.engine.train_batch(
                      mb,
-@@ -452,6 +579,11 @@
+@@ -452,6 +588,11 @@
                          sapo_tau_neg=self.config.sapo_tau_neg,
                          use_cispo_loss=self.config.use_cispo_loss,
                          use_decoupled_loss=self.config.use_decoupled_loss,
@@ -200,7 +209,7 @@
                      ),
                      loss_weight_fn=lambda x: x["loss_mask"].count_nonzero(),
                  )
-@@ -605,6 +737,128 @@
+@@ -605,6 +746,142 @@
      return loss
  
  
@@ -291,6 +300,7 @@
 +    input_data: dict,
 +    log_partition: torch.Tensor,
 +    beta: float,
++    logit_clip: float = 1.0,
 +    stats_prefix: str = "sao_state_tbrm_update",
 +    vocab_min_logits: torch.Tensor | None = None,
 +    vocab_max_logits: torch.Tensor | None = None,
@@ -303,8 +313,14 @@
 +    if log_partition is None:
 +        raise RuntimeError("SAO state TBRM requires differentiable log_partition")
 +    loss, stats = sao_state_tbrm_loss(
-+        logprobs, log_partition, input_data, beta=beta
++        logprobs,
++        log_partition,
++        input_data,
++        beta=beta,
++        logit_clip=logit_clip,
 +    )
++    mask = stats["valid"]
++    n = float(mask.sum().clamp_min(1).item())
 +    stats_tracker.scalar(
 +        **{
 +            f"{stats_prefix}_loss": float(loss.detach()),
@@ -318,6 +334,13 @@
 +            ],
 +            f"{stats_prefix}_logit_theta_mean": stats["logit_theta_mean"],
 +            f"{stats_prefix}_logit_ref_mean": stats["logit_ref_mean"],
++            f"{stats_prefix}_delta_logit_abs_mean": stats[
++                "delta_logit_abs_mean"
++            ],
++            f"{stats_prefix}_clamped_frac": stats["clamped_frac"],
++            f"{stats_prefix}_loss_clip_frac": float(
++                (stats["clip_mask"] & mask).sum().item() / n
++            ),
 +            f"{stats_prefix}_value_mean": stats["value_mean"],
 +            f"{stats_prefix}_anchor_mean": stats["anchor_mean"],
 +            f"{stats_prefix}_target_mean": stats["target_mean"],
@@ -329,7 +352,7 @@
  def grpo_loss_fn(
      logprobs: torch.Tensor,
      entropy: torch.Tensor,
-@@ -627,6 +881,9 @@
+@@ -627,6 +904,9 @@
      vocab_mean_logits: torch.Tensor | None = None,
      vocab_norm_logits: torch.Tensor | None = None,
      log_partition: torch.Tensor | None = None,
@@ -339,7 +362,7 @@
  ):
      """Loss function for actor step, all inputs should be splitted into
      pipeline micro batches, returns loss and logging stats."""
-@@ -713,6 +970,25 @@
+@@ -713,6 +993,25 @@
              raise RuntimeError("SAO token requires differentiable actor log partitions")
          loss = loss + sao_partition_loss(log_partition, input_data)
  
@@ -367,7 +390,7 @@
      rkl_stat = None
 --- a/areal/api/cli_args.py
 +++ b/areal/api/cli_args.py
-@@ -1574,6 +1574,50 @@
+@@ -1574,6 +1574,56 @@
          metadata={"help": "Optional RI-TBRM loss and frozen offline value baseline."},
      )
      sao_token: bool = False
@@ -386,6 +409,12 @@
 +    sao_state_tbrm_updates: int = field(
 +        default=2,
 +        metadata={"help": "Number of per-state TBRM optimizer passes per batch."},
++    )
++    sao_state_logit_clip: float = field(
++        default=1.0,
++        metadata={
++            "help": "Trust-region clip radius in raw action-logit units relative to batch-start prox logits."
++        },
 +    )
 +    sao_value_loss_weight: float = field(
 +        default=1.0,
@@ -418,7 +447,7 @@
      ppo_n_minibatches: int = field(
          default=4, metadata={"help": "Number of minibatches for each PPO update"}
      )
-@@ -3352,6 +3396,28 @@
+@@ -3352,6 +3402,30 @@
                  raise ValueError("SAO token requires positive finite actor.kl_ctl (beta)")
              if not self.actor.use_decoupled_loss or self.actor.prox_logp_method != PROX_LOGP_METHOD_RECOMPUTE:
                  raise ValueError("SAO token requires decoupled PPO with recomputed log probabilities")
@@ -442,6 +471,8 @@
 +                    raise ValueError("sao_token_state_tbrm and sao_token_clipped_value are mutually exclusive")
 +                if self.actor.sao_state_tbrm_updates < 1:
 +                    raise ValueError("sao_state_tbrm_updates must be >= 1")
++                if not math.isfinite(self.actor.sao_state_logit_clip) or self.actor.sao_state_logit_clip <= 0:
++                    raise ValueError("sao_state_logit_clip must be positive and finite")
 +        elif self.actor.sao_token_clipped_value or self.actor.sao_token_state_tbrm:
 +            raise ValueError("sao_token value modes require actor.sao_token=true")
          if self.actor.needs_log_partition:

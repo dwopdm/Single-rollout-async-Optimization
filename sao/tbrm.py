@@ -806,8 +806,9 @@ def sao_state_tbrm_loss(
     input_data: Mapping[str, torch.Tensor],
     *,
     beta: float,
+    logit_clip: float = 1.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Per-state local-gradient TBRM loss (stop-grad future log-ratio target).
+    """Per-state local-gradient TBRM loss with stop-grad future and logit clip.
 
     For valid action-token state ``s_t`` with chosen token ``a_t``::
 
@@ -816,23 +817,34 @@ def sao_state_tbrm_loss(
         e_t = V_theta(s_t) + beta * ell_t
               + beta * sg(sum_{k>t} ell_k) - R
 
-    and ``L = 0.5 * sum_t e_t^2 / M`` (whole-batch valid-token normalization).
-    The current-state gradient terms combine to::
+    The batch-start action logit is ``z_old = prox_logp + U_prox``.  Current
+    action logit is ``z_new = logprobs + log_partition = log pi_theta + U_theta``.
+    We apply PPO-style max clipping in logit space relative to the fixed
+    batch-start anchor::
 
-        grad V_theta + beta * grad ell_t
-        = beta * grad U_theta + beta * (grad z_theta(a_t) - grad U_theta)
-        = beta * grad z_theta(s_t, a_t)
+        z_clipped = z_old + clamp(z_new - z_old, -logit_clip, logit_clip)
+        loss_t = 0.5 * max(e_new^2, e_clipped^2)
 
-    so only the sampled action logit ``z_theta(s_t, a_t)`` gets direct
-    gradient from state ``s_t``.  Future ``ell_k`` are recomputed each forward
-    and detached (``sg``); no direct gradient flows through them.
+    with whole-batch valid-token normalization.  Only ``logprobs`` and
+    ``log_partition`` remain attached, so the gradient is on the sampled
+    action logit ``z_new`` only; future ``ell_k`` and the old-logit anchor are
+    detached.  No batch/reward/advantage normalization is applied.
     """
     mask = input_data["loss_mask"].bool()
     if not math.isfinite(float(beta)) or float(beta) <= 0:
         raise ValueError("beta must be positive and finite")
+    if not math.isfinite(float(logit_clip)) or float(logit_clip) <= 0:
+        raise ValueError("logit_clip must be positive and finite")
     if logprobs.shape != mask.shape or log_partition.shape != mask.shape:
         raise ValueError("logprobs, log_partition and loss_mask must be aligned")
-    for key in ("ref_logp", "tbrm_u_ref", "tbrm_v_reward", "sao_v_target"):
+    for key in (
+        "ref_logp",
+        "tbrm_u_ref",
+        "tbrm_v_reward",
+        "sao_v_target",
+        "prox_logp",
+        "tbrm_u_prox",
+    ):
         if key not in input_data or input_data[key].shape != mask.shape:
             raise ValueError(f"{key} must be token-aligned with loss_mask")
 
@@ -840,6 +852,10 @@ def sao_state_tbrm_loss(
     ref_u = input_data["tbrm_u_ref"].detach().float()
     anchor = input_data["tbrm_v_reward"].detach().float()
     target = input_data["sao_v_target"].detach().float()
+    z_old = (
+        input_data["prox_logp"].detach().float()
+        + input_data["tbrm_u_prox"].detach().float()
+    ).masked_fill(~mask, 0)
 
     ell = (logprobs.float() - ref_logp).masked_fill(~mask, 0)
     ell_detached = ell.detach()
@@ -854,30 +870,55 @@ def sao_state_tbrm_loss(
         raise ValueError("Expected [batch, tokens] or packed tokens with cu_seqlens")
     future_ell = (suffix - ell_detached).masked_fill(~mask, 0)
 
-    value = anchor + float(beta) * (log_partition.float() - ref_u)
     logit_theta = logprobs.float() + log_partition.float()
     logit_ref = ref_logp + ref_u
-    residual = (value + float(beta) * ell + float(beta) * future_ell - target).masked_fill(
+    # residual_base has no gradient and excluding beta * z_new.
+    residual_base = (
+        anchor
+        - float(beta) * logit_ref
+        + float(beta) * future_ell
+        - target
+    ).masked_fill(~mask, 0)
+    residual_new = (residual_base + float(beta) * logit_theta).masked_fill(
         ~mask, 0
     )
+    clipped_delta = (logit_theta - z_old).clamp(
+        -float(logit_clip), float(logit_clip)
+    )
+    z_clipped = z_old + clipped_delta
+    residual_clipped = (residual_base + float(beta) * z_clipped).masked_fill(
+        ~mask, 0
+    )
+    loss_tokens = torch.maximum(
+        residual_new.square(), residual_clipped.square()
+    ).masked_fill(~mask, 0)
     denom = mask.sum().clamp_min(1)
-    loss = 0.5 * residual.square().sum() / denom
+    loss = 0.5 * loss_tokens.sum() / denom
     with torch.no_grad():
         n = float(denom.item())
+        delta_logit = (logit_theta - z_old).masked_fill(~mask, 0)
+        clipped_mask = (residual_clipped.square() > residual_new.square()) & mask
+        value = anchor + float(beta) * (log_partition.float() - ref_u)
         stats = {
             "valid": mask,
             "loss": loss.detach(),
-            "residual": residual.detach(),
+            "residual": residual_new.detach(),
+            "residual_clipped": residual_clipped.detach(),
             "future_log_ratio": future_ell,
             "logit_theta": logit_theta.detach(),
             "logit_ref": logit_ref.detach(),
+            "z_old": z_old.detach(),
+            "z_clipped": z_clipped.detach(),
+            "delta_logit": delta_logit.detach(),
+            "clip_mask": clipped_mask,
+            "clamped_mask": ((delta_logit.abs() > float(logit_clip)) & mask),
             "value": value.detach(),
             "target": target.detach(),
             "anchor": anchor.detach(),
             "residual_abs_mean": float(
-                (residual.abs() * mask).sum().item() / n
+                (residual_new.abs() * mask).sum().item() / n
             ),
-            "residual_mean": float((residual * mask).sum().item() / n),
+            "residual_mean": float((residual_new * mask).sum().item() / n),
             "future_log_ratio_mean": float(
                 (future_ell * mask).sum().item() / n
             ),
@@ -887,6 +928,12 @@ def sao_state_tbrm_loss(
             "value_mean": float((value.detach() * mask).sum().item() / n),
             "anchor_mean": float((anchor * mask).sum().item() / n),
             "target_mean": float((target * mask).sum().item() / n),
+            "delta_logit_abs_mean": float(
+                (delta_logit.abs() * mask).sum().item() / n
+            ),
+            "clamped_frac": float(
+                (((delta_logit.abs() > float(logit_clip)) & mask).sum().item() / n)
+            ),
         }
     return loss, stats
 
