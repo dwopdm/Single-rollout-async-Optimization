@@ -800,6 +800,89 @@ def sao_policy_ratio_clip_loss(
     return penalty, stats
 
 
+def sao_state_tbrm_value_loss(
+    logprobs: torch.Tensor,
+    log_partition: torch.Tensor,
+    input_data: Mapping[str, torch.Tensor],
+    *,
+    beta: float,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Value-only pass of per-state TBRM: gradient only through V_theta/U_theta.
+
+    Keeps the current log-policy and stop-grad future log-ratio target frozen::
+
+        ell_det = sg(log pi_theta(a_t|s_t) - log pi_ref(a_t|s_t))
+        future_det = sg(sum_{k>t} ell_k)
+        V_theta(s_t) = reward_ref + beta * (U_theta(s_t) - U_ref(s_t))
+        e_t = V_theta(s_t) + beta * ell_det + beta * future_det - R
+        loss = 0.5 * sum_t e_t^2 / M
+
+    Gradient is ``beta * e_t * grad U_theta(s_t) / M`` only (no logprob
+    gradient), i.e. a pure value update.
+    """
+    mask = input_data["loss_mask"].bool()
+    if not math.isfinite(float(beta)) or float(beta) <= 0:
+        raise ValueError("beta must be positive and finite")
+    if logprobs.shape != mask.shape or log_partition.shape != mask.shape:
+        raise ValueError("logprobs, log_partition and loss_mask must be aligned")
+    for key in ("ref_logp", "tbrm_u_ref", "tbrm_v_reward", "sao_v_target"):
+        if key not in input_data or input_data[key].shape != mask.shape:
+            raise ValueError(f"{key} must be token-aligned with loss_mask")
+
+    ref_logp = input_data["ref_logp"].detach().float()
+    ref_u = input_data["tbrm_u_ref"].detach().float()
+    anchor = input_data["tbrm_v_reward"].detach().float()
+    target = input_data["sao_v_target"].detach().float()
+
+    ell_det = (logprobs.detach().float() - ref_logp).masked_fill(~mask, 0)
+    if mask.ndim == 2:
+        suffix = ell_det.flip(-1).cumsum(-1).flip(-1)
+    elif mask.ndim == 1 and "cu_seqlens" in input_data:
+        lengths = (
+            input_data["cu_seqlens"].to(device=ell_det.device, dtype=torch.long).diff()
+        )
+        suffix = _suffix_sum(ell_det, lengths)
+    else:
+        raise ValueError("Expected [batch, tokens] or packed tokens with cu_seqlens")
+    future_ell = (suffix - ell_det).masked_fill(~mask, 0)
+
+    value = anchor + float(beta) * (log_partition.float() - ref_u)
+    logit_theta = logprobs.detach().float() + log_partition.float()
+    logit_ref = ref_logp + ref_u
+    residual = (value + float(beta) * ell_det + float(beta) * future_ell - target).masked_fill(
+        ~mask, 0
+    )
+    denom = mask.sum().clamp_min(1)
+    loss = 0.5 * residual.square().sum() / denom
+    with torch.no_grad():
+        n = float(denom.item())
+        stats = {
+            "valid": mask,
+            "loss": loss.detach(),
+            "residual": residual.detach(),
+            "future_log_ratio": future_ell,
+            "logit_theta": logit_theta.detach(),
+            "logit_ref": logit_ref.detach(),
+            "value": value.detach(),
+            "target": target.detach(),
+            "anchor": anchor.detach(),
+            "residual_abs_mean": float(
+                (residual.abs() * mask).sum().item() / n
+            ),
+            "residual_mean": float((residual * mask).sum().item() / n),
+            "future_log_ratio_mean": float(
+                (future_ell * mask).sum().item() / n
+            ),
+            "current_log_ratio_mean": float((ell_det * mask).sum().item() / n),
+            "logit_theta_mean": float((logit_theta.detach() * mask).sum().item() / n),
+            "logit_ref_mean": float((logit_ref * mask).sum().item() / n),
+            "value_mean": float((value.detach() * mask).sum().item() / n),
+            "anchor_mean": float((anchor * mask).sum().item() / n),
+            "target_mean": float((target * mask).sum().item() / n),
+        }
+    return loss, stats
+
+
 def sao_state_tbrm_loss(
     logprobs: torch.Tensor,
     log_partition: torch.Tensor,
@@ -1303,6 +1386,7 @@ __all__ = [
     "sao_partition_loss",
     "sao_policy_ratio_clip_loss",
     "sao_state_tbrm_loss",
+    "sao_state_tbrm_value_loss",
     "suffix_tbrm_loss",
     "tbrm_log_partition",
     "value_metrics",

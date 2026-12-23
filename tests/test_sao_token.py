@@ -11,6 +11,7 @@ from sao.tbrm import (
     sao_partition_loss,
     sao_policy_ratio_clip_loss,
     sao_state_tbrm_loss,
+    sao_state_tbrm_value_loss,
 )
 
 
@@ -379,3 +380,71 @@ def test_state_tbrm_loss_clips_logit_delta_relative_to_old_logit():
     assert torch.count_nonzero(logits.grad) == 0
     with pytest.raises(ValueError, match="logit_clip"):
         sao_state_tbrm_loss(logp, u, data, beta=beta, logit_clip=0.0)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_state_tbrm_value_loss_gradient_only_through_log_partition(packed):
+    beta = 0.5
+    mask_2d = torch.tensor([[0, 1, 1, 1], [1, 1, 1, 0]], dtype=torch.bool)
+    labels_2d = torch.tensor([[0, 1, 2, 3], [4, 0, 1, 2]], dtype=torch.long)
+    logits_2d = torch.randn(
+        2, 4, 5, generator=torch.Generator().manual_seed(7), requires_grad=True
+    )
+    ref_logits_2d = torch.randn(
+        2, 4, 5, generator=torch.Generator().manual_seed(11)
+    )
+
+    def scores(z):
+        logp = z.log_softmax(-1).gather(-1, labels_2d[..., None]).squeeze(-1)
+        return logp, z.logsumexp(-1)
+
+    logp, u = scores(logits_2d)
+    ref_logp, ref_u = scores(ref_logits_2d.detach())
+    anchor_2d = torch.tensor([[0.0, 0.2, 0.2, 0.2], [0.4, 0.4, 0.4, 0.0]])
+    target_2d = torch.tensor([[0.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]])
+    if packed:
+        data = dict(
+            loss_mask=mask_2d.flatten(),
+            ref_logp=ref_logp.flatten(),
+            tbrm_u_ref=ref_u.flatten(),
+            tbrm_v_reward=anchor_2d.flatten(),
+            sao_v_target=target_2d.flatten(),
+            cu_seqlens=torch.tensor([0, 4, 8], dtype=torch.int32),
+        )
+        out = sao_state_tbrm_value_loss(
+            logp.flatten(), u.flatten(), data, beta=beta
+        )
+    else:
+        data = dict(
+            loss_mask=mask_2d,
+            ref_logp=ref_logp.detach(),
+            tbrm_u_ref=ref_u.detach(),
+            tbrm_v_reward=anchor_2d,
+            sao_v_target=target_2d,
+        )
+        out = sao_state_tbrm_value_loss(logp, u, data, beta=beta)
+    loss, stats = out
+
+    ell = (logp.detach() - ref_logp).masked_fill(~mask_2d, 0)
+    future = torch.zeros_like(ell)
+    for row in range(2):
+        for t in range(4):
+            future[row, t] = ell[row, t + 1:].sum()
+    value = anchor_2d + beta * (u - ref_u)
+    residual = (value + beta * ell + beta * future - target_2d).masked_fill(
+        ~mask_2d, 0
+    )
+    expected_loss = 0.5 * residual.square().sum() / mask_2d.sum()
+    torch.testing.assert_close(loss, expected_loss)
+    loss.backward()
+    # Only U_theta/log_partition contributes: grad = beta*e*softmax/M.
+    probs = logits_2d.softmax(-1)
+    expected_grad = torch.zeros_like(logits_2d)
+    n = mask_2d.sum().item()
+    for row in range(2):
+        for t in range(4):
+            if mask_2d[row, t]:
+                expected_grad[row, t] = beta * residual[row, t] * probs[row, t] / n
+    torch.testing.assert_close(
+        logits_2d.grad, expected_grad, rtol=1e-5, atol=1e-6
+    )
