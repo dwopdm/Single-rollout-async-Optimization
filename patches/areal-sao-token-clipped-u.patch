@@ -171,7 +171,7 @@
 +                                for key, val in train_stat.items()
 +                            }
 +                        )
-+                # Phase 2: Q/logit update(s), default exactly one; never two Q updates.
++                # Phase 2: configured Q/logit updates (e.g. one or two per batch).
 +                for k in range(q_updates):
 +                    prefix = (
 +                        "sao_state_tbrm_q"
