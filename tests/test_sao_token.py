@@ -308,7 +308,7 @@ def test_state_tbrm_loss_gradient_only_sampled_logits_with_stopgrad_future(packe
         out = sao_state_tbrm_loss(logp, u, data, beta=beta)
     loss, stats = out
 
-    ell = (logp - ref_logp).masked_fill(~mask_2d, 0)
+    ell = logp.masked_fill(~mask_2d, 0)
     future = torch.zeros_like(ell)
     for row in range(2):
         for t in range(4):
@@ -324,7 +324,7 @@ def test_state_tbrm_loss_gradient_only_sampled_logits_with_stopgrad_future(packe
     if packed:
         future_cmp = future_cmp.flatten()
         residual_cmp = residual_cmp.flatten()
-    torch.testing.assert_close(stats["future_log_ratio"], future_cmp)
+    torch.testing.assert_close(stats["future_log_prob"], future_cmp)
     torch.testing.assert_close(stats["residual"], residual_cmp)
 
     loss.backward()
@@ -380,7 +380,7 @@ def test_state_tbrm_q_loss_sao_dis_importance_weight_and_logpi_clip():
         logpi_clip_weight=10.0,
         logpi_clip_eps=0.3,
     )
-    ell = (logp.detach() - ref_logp).masked_fill(~mask, 0)
+    ell = logp.detach().masked_fill(~mask, 0)
     future = torch.tensor([[[ell[0, 1:].sum(), ell[0, 2], 0.0]]])
     # future_ell for each state: t0=ell1+ell2, t1=ell2, t2=0
     future = torch.cat([ell[0, 1:].sum().reshape(1), ell[0, 2].reshape(1), torch.zeros(1)]).reshape(1, 3)

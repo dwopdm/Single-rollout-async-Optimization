@@ -300,7 +300,7 @@
                      ),
                      loss_weight_fn=lambda x: x["loss_mask"].count_nonzero(),
                  )
-@@ -605,6 +837,193 @@
+@@ -605,6 +837,199 @@
      return loss
  
  
@@ -410,6 +410,12 @@
 +            f"{stats_prefix}_loss": float(loss.detach()),
 +            f"{stats_prefix}_residual_abs_mean": stats["residual_abs_mean"],
 +            f"{stats_prefix}_residual_mean": stats["residual_mean"],
++            f"{stats_prefix}_future_log_prob_mean": stats[
++                "future_log_prob_mean"
++            ],
++            f"{stats_prefix}_current_log_prob_mean": stats[
++                "current_log_prob_mean"
++            ],
 +            f"{stats_prefix}_future_log_ratio_mean": stats[
 +                "future_log_ratio_mean"
 +            ],
@@ -443,7 +449,7 @@
 +    vocab_mean_logits: torch.Tensor | None = None,
 +    vocab_norm_logits: torch.Tensor | None = None,
 +):
-+    """Q-update pass of per-state TBRM with SAO IS/DIS and logpi-update clip."""
++    """Q-update pass of per-state TBRM (raw log pi_theta, no log pi_ref) with SAO IS/DIS and logpi-update clip."""
 +    del entropy, vocab_min_logits, vocab_max_logits
 +    del vocab_mean_logits, vocab_norm_logits
 +    if log_partition is None:
@@ -494,7 +500,7 @@
  def grpo_loss_fn(
      logprobs: torch.Tensor,
      entropy: torch.Tensor,
-@@ -627,6 +1046,9 @@
+@@ -627,6 +1052,9 @@
      vocab_mean_logits: torch.Tensor | None = None,
      vocab_norm_logits: torch.Tensor | None = None,
      log_partition: torch.Tensor | None = None,
@@ -504,7 +510,7 @@
  ):
      """Loss function for actor step, all inputs should be splitted into
      pipeline micro batches, returns loss and logging stats."""
-@@ -713,6 +1135,25 @@
+@@ -713,6 +1141,25 @@
              raise RuntimeError("SAO token requires differentiable actor log partitions")
          loss = loss + sao_partition_loss(log_partition, input_data)
  

@@ -898,9 +898,9 @@ def sao_state_tbrm_loss(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Q-update pass of per-state TBRM with SAO IS/DIS and logpi-update clip.
 
-    Q residual is unclipped::
+    Q residual is unclipped and does NOT use log pi_ref::
 
-        ell_t = log pi_theta(a_t|s_t) - log pi_ref(a_t|s_t)
+        ell_t = log pi_theta(a_t|s_t)
         V_theta(s_t) = reward_ref + beta * (U_theta(s_t) - U_ref(s_t))
         e_t = V_theta(s_t) + beta * ell_t
               + beta * sg(sum_{k>t} ell_k) - R
@@ -959,18 +959,24 @@ def sao_state_tbrm_loss(
             behave_ratio, float(dis_lower), float(dis_upper)
         ).masked_fill(~mask, 0.0)
 
-    ell = (logprobs.float() - ref_logp).masked_fill(~mask, 0)
+    # Current residual uses raw log pi_theta (no log pi_ref term).
+    ell = logprobs.float().masked_fill(~mask, 0)
     ell_detached = ell.detach()
+    # Reference-relative log-ratio is kept for diagnostics/logging only.
+    ref_ell = (logprobs.detach().float() - ref_logp).masked_fill(~mask, 0)
     if mask.ndim == 2:
         suffix = ell_detached.flip(-1).cumsum(-1).flip(-1)
+        ref_suffix = ref_ell.flip(-1).cumsum(-1).flip(-1)
     elif mask.ndim == 1 and "cu_seqlens" in input_data:
         lengths = (
             input_data["cu_seqlens"].to(device=ell.device, dtype=torch.long).diff()
         )
         suffix = _suffix_sum(ell_detached, lengths)
+        ref_suffix = _suffix_sum(ref_ell, lengths)
     else:
         raise ValueError("Expected [batch, tokens] or packed tokens with cu_seqlens")
     future_ell = (suffix - ell_detached).masked_fill(~mask, 0)
+    future_ref_ell = (ref_suffix - ref_ell).masked_fill(~mask, 0)
 
     value = anchor + float(beta) * (log_partition.float() - ref_u)
     logit_theta = logprobs.float() + log_partition.float()
@@ -1017,7 +1023,10 @@ def sao_state_tbrm_loss(
             "loss": loss.detach(),
             "residual_loss": residual_loss.detach(),
             "residual": residual.detach(),
-            "future_log_ratio": future_ell,
+            "future_log_prob": future_ell,
+            "current_log_prob": ell.detach(),
+            "future_log_ratio": future_ref_ell,
+            "current_log_ratio": ref_ell,
             "logit_theta": logit_theta.detach(),
             "logit_ref": logit_ref.detach(),
             "value": value.detach(),
@@ -1027,10 +1036,14 @@ def sao_state_tbrm_loss(
                 (residual.abs() * mask).sum().item() / n
             ),
             "residual_mean": float((residual * mask).sum().item() / n),
-            "future_log_ratio_mean": float(
+            "future_log_prob_mean": float(
                 (future_ell * mask).sum().item() / n
             ),
-            "current_log_ratio_mean": float((ell.detach() * mask).sum().item() / n),
+            "current_log_prob_mean": float((ell.detach() * mask).sum().item() / n),
+            "future_log_ratio_mean": float(
+                (future_ref_ell * mask).sum().item() / n
+            ),
+            "current_log_ratio_mean": float((ref_ell * mask).sum().item() / n),
             "logit_theta_mean": float((logit_theta.detach() * mask).sum().item() / n),
             "logit_ref_mean": float((logit_ref * mask).sum().item() / n),
             "value_mean": float((value.detach() * mask).sum().item() / n),
