@@ -42,6 +42,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from .dis import dis_mask, dis_token_weight, importance_ratio
 from .frozen_critic import FrozenSAOValue
 
 _FORMAT_VERSION = 1
@@ -889,35 +890,44 @@ def sao_state_tbrm_loss(
     input_data: Mapping[str, torch.Tensor],
     *,
     beta: float,
-    logit_clip: float = 1.0,
+    dis_lower: float = 0.3,
+    dis_upper: float = 5.0,
+    logpi_clip_eps: float = 0.3,
+    logpi_clip_max_log: float = 1.0,
+    logpi_clip_weight: float = 10.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Per-state local-gradient TBRM loss with stop-grad future and logit clip.
+    """Q-update pass of per-state TBRM with SAO IS/DIS and logpi-update clip.
 
-    For valid action-token state ``s_t`` with chosen token ``a_t``::
+    Q residual is unclipped::
 
         ell_t = log pi_theta(a_t|s_t) - log pi_ref(a_t|s_t)
         V_theta(s_t) = reward_ref + beta * (U_theta(s_t) - U_ref(s_t))
         e_t = V_theta(s_t) + beta * ell_t
               + beta * sg(sum_{k>t} ell_k) - R
 
-    The batch-start action logit is ``z_old = prox_logp + U_prox``.  Current
-    action logit is ``z_new = logprobs + log_partition = log pi_theta + U_theta``.
-    We apply PPO-style max clipping in logit space relative to the fixed
-    batch-start anchor::
+    SAO behavior importance sampling + DIS are applied on Q tokens::
 
-        z_clipped = z_old + clamp(z_new - z_old, -logit_clip, logit_clip)
-        loss_t = 0.5 * max(e_new^2, e_clipped^2)
+        w_t = pi_prox(a_t|s_t) / pi_behave(a_t|s_t)
+        DIS keeps tokens with w_t in [dis_lower, dis_upper], else weight 0
 
-    with whole-batch valid-token normalization.  Only ``logprobs`` and
-    ``log_partition`` remain attached, so the gradient is on the sampled
-    action logit ``z_new`` only; future ``ell_k`` and the old-logit anchor are
-    detached.  No batch/reward/advantage normalization is applied.
+    The Q residual loss is weighted by the DIS behavior importance weight and
+    normalized by the original valid-token count::
+
+        L_Q_base = (1 / M_original) sum_t m_t w_t * 0.5 * e_t^2
+
+    Additionally, the current-policy log-ratio change relative to the batch
+    proximal policy is soft-clipped by a per-token Huber hinge penalty::
+
+        L_logpi_clip = Huber_hinge(pi_theta/pi_prox outside [1-eps, 1+eps])
+
+    No clipping is applied to the Q residual itself.  Current-state gradient
+    still flows through ``logprobs + log_partition`` (sampled action logit).
     """
     mask = input_data["loss_mask"].bool()
     if not math.isfinite(float(beta)) or float(beta) <= 0:
         raise ValueError("beta must be positive and finite")
-    if not math.isfinite(float(logit_clip)) or float(logit_clip) <= 0:
-        raise ValueError("logit_clip must be positive and finite")
+    if not (0 < float(dis_lower) < float(dis_upper)):
+        raise ValueError("DIS requires 0 < dis_lower < dis_upper")
     if logprobs.shape != mask.shape or log_partition.shape != mask.shape:
         raise ValueError("logprobs, log_partition and loss_mask must be aligned")
     for key in (
@@ -926,7 +936,7 @@ def sao_state_tbrm_loss(
         "tbrm_v_reward",
         "sao_v_target",
         "prox_logp",
-        "tbrm_u_prox",
+        "logprobs",
     ):
         if key not in input_data or input_data[key].shape != mask.shape:
             raise ValueError(f"{key} must be token-aligned with loss_mask")
@@ -935,10 +945,19 @@ def sao_state_tbrm_loss(
     ref_u = input_data["tbrm_u_ref"].detach().float()
     anchor = input_data["tbrm_v_reward"].detach().float()
     target = input_data["sao_v_target"].detach().float()
-    z_old = (
-        input_data["prox_logp"].detach().float()
-        + input_data["tbrm_u_prox"].detach().float()
-    ).masked_fill(~mask, 0)
+    prox_logp = input_data["prox_logp"].detach().float()
+    behave_logp = input_data["logprobs"].detach().float()
+
+    # SAO behavior importance sampling + DIS mask/weight (prox / behavior).
+    with torch.no_grad():
+        behave_ratio = importance_ratio(prox_logp, behave_logp)
+        behave_ratio = torch.where(
+            torch.isfinite(behave_ratio), behave_ratio, torch.zeros_like(behave_ratio)
+        )
+        dis_keep = dis_mask(behave_ratio, float(dis_lower), float(dis_upper)) & mask
+        dis_weight = dis_token_weight(
+            behave_ratio, float(dis_lower), float(dis_upper)
+        ).masked_fill(~mask, 0.0)
 
     ell = (logprobs.float() - ref_logp).masked_fill(~mask, 0)
     ell_detached = ell.detach()
@@ -953,55 +972,61 @@ def sao_state_tbrm_loss(
         raise ValueError("Expected [batch, tokens] or packed tokens with cu_seqlens")
     future_ell = (suffix - ell_detached).masked_fill(~mask, 0)
 
+    value = anchor + float(beta) * (log_partition.float() - ref_u)
     logit_theta = logprobs.float() + log_partition.float()
     logit_ref = ref_logp + ref_u
-    # residual_base has no gradient and excluding beta * z_new.
-    residual_base = (
-        anchor
-        - float(beta) * logit_ref
+    residual = (
+        value
+        + float(beta) * ell
         + float(beta) * future_ell
         - target
     ).masked_fill(~mask, 0)
-    residual_new = (residual_base + float(beta) * logit_theta).masked_fill(
-        ~mask, 0
-    )
-    clipped_delta = (logit_theta - z_old).clamp(
-        -float(logit_clip), float(logit_clip)
-    )
-    z_clipped = z_old + clipped_delta
-    residual_clipped = (residual_base + float(beta) * z_clipped).masked_fill(
-        ~mask, 0
-    )
-    loss_tokens = torch.maximum(
-        residual_new.square(), residual_clipped.square()
-    ).masked_fill(~mask, 0)
     denom = mask.sum().clamp_min(1)
-    loss = 0.5 * loss_tokens.sum() / denom
+    residual_loss = 0.5 * (dis_weight * residual.square()).sum() / denom
+
+    # Soft clip of the current/proximal log-policy update only (Q residual
+    # itself remains unclipped).
+    if float(logpi_clip_weight) > 0.0:
+        logpi_penalty, logpi_stats = sao_policy_ratio_clip_loss(
+            logprobs,
+            prox_logp,
+            dis_keep,
+            eps=float(logpi_clip_eps),
+            max_log_violation=float(logpi_clip_max_log),
+        )
+        n_keep = float(dis_keep.sum().clamp_min(1).item())
+        # Convert penalty average over kept tokens to original-batch mean.
+        keep_fraction = float(dis_keep.sum().item()) / float(denom.item())
+        logpi_penalty_scaled = logpi_penalty * keep_fraction
+        loss = residual_loss + float(logpi_clip_weight) * logpi_penalty_scaled
+    else:
+        logpi_penalty = torch.zeros((), device=logprobs.device)
+        logpi_penalty_scaled = logpi_penalty
+        logpi_stats = {
+            "ratio": torch.ones_like(logprobs.detach()),
+            "clip_mask": torch.zeros_like(mask),
+            "cap_mask": torch.zeros_like(mask),
+        }
+        keep_fraction = float(dis_keep.sum().item()) / float(denom.item())
+        loss = residual_loss
+
     with torch.no_grad():
         n = float(denom.item())
-        delta_logit = (logit_theta - z_old).masked_fill(~mask, 0)
-        clipped_mask = (residual_clipped.square() > residual_new.square()) & mask
-        value = anchor + float(beta) * (log_partition.float() - ref_u)
         stats = {
             "valid": mask,
             "loss": loss.detach(),
-            "residual": residual_new.detach(),
-            "residual_clipped": residual_clipped.detach(),
+            "residual_loss": residual_loss.detach(),
+            "residual": residual.detach(),
             "future_log_ratio": future_ell,
             "logit_theta": logit_theta.detach(),
             "logit_ref": logit_ref.detach(),
-            "z_old": z_old.detach(),
-            "z_clipped": z_clipped.detach(),
-            "delta_logit": delta_logit.detach(),
-            "clip_mask": clipped_mask,
-            "clamped_mask": ((delta_logit.abs() > float(logit_clip)) & mask),
             "value": value.detach(),
             "target": target.detach(),
             "anchor": anchor.detach(),
             "residual_abs_mean": float(
-                (residual_new.abs() * mask).sum().item() / n
+                (residual.abs() * mask).sum().item() / n
             ),
-            "residual_mean": float((residual_new * mask).sum().item() / n),
+            "residual_mean": float((residual * mask).sum().item() / n),
             "future_log_ratio_mean": float(
                 (future_ell * mask).sum().item() / n
             ),
@@ -1011,15 +1036,27 @@ def sao_state_tbrm_loss(
             "value_mean": float((value.detach() * mask).sum().item() / n),
             "anchor_mean": float((anchor * mask).sum().item() / n),
             "target_mean": float((target * mask).sum().item() / n),
-            "delta_logit_abs_mean": float(
-                (delta_logit.abs() * mask).sum().item() / n
+            "dis_keep_fraction": keep_fraction,
+            "dis_mask_ratio": 1.0 - keep_fraction,
+            "dis_ratio_mean": float(
+                (behave_ratio * mask).sum().item()
+                / n
             ),
-            "clamped_frac": float(
-                (((delta_logit.abs() > float(logit_clip)) & mask).sum().item() / n)
+            "dis_weight_mean": float(
+                (dis_weight * mask).sum().item() / n
+            ),
+            "logpi_clip_frac": float(
+                (logpi_stats["clip_mask"] & mask).sum().item() / n
+            ),
+            "logpi_cap_frac": float(
+                (logpi_stats["cap_mask"] & mask).sum().item() / n
+            ),
+            "logpi_penalty": float(logpi_penalty_scaled.detach()),
+            "logpi_weighted_penalty": float(
+                (float(logpi_clip_weight) * logpi_penalty_scaled).detach()
             ),
         }
     return loss, stats
-
 
 def sao_partition_loss(
     log_partition: torch.Tensor,

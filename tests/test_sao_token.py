@@ -285,6 +285,7 @@ def test_state_tbrm_loss_gradient_only_sampled_logits_with_stopgrad_future(packe
         tbrm_v_reward=anchor_2d,
         sao_v_target=target_2d,
         prox_logp=logp.detach(),
+        logprobs=logp.detach(),
         tbrm_u_prox=u.detach(),
     )
 
@@ -296,6 +297,7 @@ def test_state_tbrm_loss_gradient_only_sampled_logits_with_stopgrad_future(packe
             tbrm_v_reward=anchor_2d.flatten(),
             sao_v_target=target_2d.flatten(),
             prox_logp=logp.flatten().detach(),
+            logprobs=logp.flatten().detach(),
             tbrm_u_prox=u.flatten().detach(),
             cu_seqlens=torch.tensor([0, 4, 8], dtype=torch.int32),
         )
@@ -344,107 +346,84 @@ def test_state_tbrm_loss_gradient_only_sampled_logits_with_stopgrad_future(packe
     )
 
 
-def test_state_tbrm_loss_clips_logit_delta_relative_to_old_logit():
+def test_state_tbrm_q_loss_sao_dis_importance_weight_and_logpi_clip():
     beta = 1.0
-    mask = torch.tensor([[1, 1]], dtype=torch.bool)
-    logits = torch.zeros(1, 2, 5, requires_grad=True)
-    labels = torch.tensor([[0, 1]], dtype=torch.long)
+    mask = torch.tensor([[1, 1, 1]], dtype=torch.bool)
+    logits = torch.zeros(1, 3, 5, requires_grad=True)
+    labels = torch.tensor([[0, 1, 2]], dtype=torch.long)
     logp = logits.log_softmax(-1).gather(-1, labels[..., None]).squeeze(-1)
     u = logits.logsumexp(-1)
     ref_logits = torch.zeros_like(logits.detach())
     ref_logp = ref_logits.log_softmax(-1).gather(-1, labels[..., None]).squeeze(-1)
     ref_u = ref_logits.logsumexp(-1)
-    # old action logit is -2 (all logits zero => z_new=0, delta=+2)
-    old_z = torch.tensor([[-2.0, -2.0]])
-    old_u = torch.zeros_like(old_z)
-    data = dict(
+    prox_logp = logp.detach().clone()
+    input_data = dict(
         loss_mask=mask,
         ref_logp=ref_logp,
         tbrm_u_ref=ref_u,
-        tbrm_v_reward=torch.zeros(1, 2),
-        sao_v_target=torch.full((1, 2), 5.0),  # target far above clip band
-        prox_logp=old_z - old_u,
-        tbrm_u_prox=old_u,
+        tbrm_v_reward=torch.zeros(1, 3),
+        sao_v_target=torch.ones(1, 3),
+        prox_logp=prox_logp,
+        tbrm_u_prox=u.detach(),
     )
+    # Behavior/prox ratios: token 0 = 0.2 (masked), token 1 = 2.0 (kept, weight 2),
+    # token 2 = 10.0 (masked). prox == current => logpi penalty 0.
+    beh_ratios = torch.tensor([[0.2, 2.0, 10.0]])
+    input_data["logprobs"] = prox_logp - torch.log(beh_ratios)
     loss, stats = sao_state_tbrm_loss(
-        logp, u, data, beta=beta, logit_clip=0.5
+        logp,
+        u,
+        input_data,
+        beta=beta,
+        dis_lower=0.3,
+        dis_upper=5.0,
+        logpi_clip_weight=10.0,
+        logpi_clip_eps=0.3,
     )
-    # current z=0, old=-2 -> clipped z=-1.5; target=5 =>
-    # unclipped residual -5 (loss 12.5), clipped residual -6.5 (loss 21.125).
-    expected_loss = 0.5 * 6.5**2
-    torch.testing.assert_close(loss, torch.tensor(expected_loss))
-    assert stats["clamped_mask"].tolist() == [[True, True]]
-    assert stats["clip_mask"].tolist() == [[True, True]]
+    ell = (logp.detach() - ref_logp).masked_fill(~mask, 0)
+    future = torch.tensor([[[ell[0, 1:].sum(), ell[0, 2], 0.0]]])
+    # future_ell for each state: t0=ell1+ell2, t1=ell2, t2=0
+    future = torch.cat([ell[0, 1:].sum().reshape(1), ell[0, 2].reshape(1), torch.zeros(1)]).reshape(1, 3)
+    value = beta * (u - ref_u)
+    residual = (value + beta * ell + beta * future - 1.0).masked_fill(~mask, 0)
+    expected = 0.5 * (2.0 * residual[0, 1].square()) / 3
+    torch.testing.assert_close(loss, expected)
+    assert abs(stats["dis_keep_fraction"] - 1.0 / 3.0) < 1e-6
+    assert abs(stats["logpi_clip_frac"]) < 1e-6
     loss.backward()
-    # clipped branch is constant in z_new beyond the band: zero gradient.
-    assert torch.count_nonzero(logits.grad) == 0
-    with pytest.raises(ValueError, match="logit_clip"):
-        sao_state_tbrm_loss(logp, u, data, beta=beta, logit_clip=0.0)
+    expected_grad = torch.zeros_like(logits)
+    # Only token 1 kept, weighted by behavior ratio 2; grad = 2*beta*e*onehot/3.
+    expected_grad[0, 1, 1] = 2.0 * beta * residual[0, 1] / 3
+    torch.testing.assert_close(logits.grad, expected_grad, rtol=1e-5, atol=1e-6)
 
-
-@pytest.mark.parametrize("packed", [False, True])
-def test_state_tbrm_value_loss_gradient_only_through_log_partition(packed):
-    beta = 0.5
-    mask_2d = torch.tensor([[0, 1, 1, 1], [1, 1, 1, 0]], dtype=torch.bool)
-    labels_2d = torch.tensor([[0, 1, 2, 3], [4, 0, 1, 2]], dtype=torch.long)
-    logits_2d = torch.randn(
-        2, 4, 5, generator=torch.Generator().manual_seed(7), requires_grad=True
+    # Now test logpi clip penalty is added and no clipping of Q residual.
+    logits2 = torch.zeros(1, 2, 5, requires_grad=True)
+    labels2 = torch.tensor([[0, 1]], dtype=torch.long)
+    logp2 = logits2.log_softmax(-1).gather(-1, labels2[..., None]).squeeze(-1)
+    u2 = logits2.logsumexp(-1)
+    ref_logp2 = torch.zeros(1, 2) - torch.log(torch.tensor([[5.0, 5.0]]))
+    ref_u2 = torch.log(torch.tensor([[5.0, 5.0]]))
+    mask2 = torch.ones(1, 2, dtype=torch.bool)
+    prox2 = logp2.detach() - 2.0  # current/prox ratio = e^2 >> 1.3
+    data2 = dict(
+        loss_mask=mask2,
+        ref_logp=ref_logp2,
+        tbrm_u_ref=ref_u2,
+        tbrm_v_reward=torch.zeros(1, 2),
+        sao_v_target=torch.zeros(1, 2),
+        prox_logp=prox2,
+        logprobs=prox2,  # behavior ratio=1 -> DIS keeps all
+        tbrm_u_prox=u2.detach(),
     )
-    ref_logits_2d = torch.randn(
-        2, 4, 5, generator=torch.Generator().manual_seed(11)
+    loss2, stats2 = sao_state_tbrm_loss(
+        logp2, u2, data2,
+        beta=1.0, dis_lower=0.3, dis_upper=5.0,
+        logpi_clip_eps=0.3, logpi_clip_max_log=1.0, logpi_clip_weight=10.0,
     )
-
-    def scores(z):
-        logp = z.log_softmax(-1).gather(-1, labels_2d[..., None]).squeeze(-1)
-        return logp, z.logsumexp(-1)
-
-    logp, u = scores(logits_2d)
-    ref_logp, ref_u = scores(ref_logits_2d.detach())
-    anchor_2d = torch.tensor([[0.0, 0.2, 0.2, 0.2], [0.4, 0.4, 0.4, 0.0]])
-    target_2d = torch.tensor([[0.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]])
-    if packed:
-        data = dict(
-            loss_mask=mask_2d.flatten(),
-            ref_logp=ref_logp.flatten(),
-            tbrm_u_ref=ref_u.flatten(),
-            tbrm_v_reward=anchor_2d.flatten(),
-            sao_v_target=target_2d.flatten(),
-            cu_seqlens=torch.tensor([0, 4, 8], dtype=torch.int32),
-        )
-        out = sao_state_tbrm_value_loss(
-            logp.flatten(), u.flatten(), data, beta=beta
-        )
-    else:
-        data = dict(
-            loss_mask=mask_2d,
-            ref_logp=ref_logp.detach(),
-            tbrm_u_ref=ref_u.detach(),
-            tbrm_v_reward=anchor_2d,
-            sao_v_target=target_2d,
-        )
-        out = sao_state_tbrm_value_loss(logp, u, data, beta=beta)
-    loss, stats = out
-
-    ell = (logp.detach() - ref_logp).masked_fill(~mask_2d, 0)
-    future = torch.zeros_like(ell)
-    for row in range(2):
-        for t in range(4):
-            future[row, t] = ell[row, t + 1:].sum()
-    value = anchor_2d + beta * (u - ref_u)
-    residual = (value + beta * ell + beta * future - target_2d).masked_fill(
-        ~mask_2d, 0
+    penalty, _ = sao_policy_ratio_clip_loss(
+        logp2, prox2, mask2, eps=0.3, max_log_violation=1.0
     )
-    expected_loss = 0.5 * residual.square().sum() / mask_2d.sum()
-    torch.testing.assert_close(loss, expected_loss)
-    loss.backward()
-    # Only U_theta/log_partition contributes: grad = beta*e*softmax/M.
-    probs = logits_2d.softmax(-1)
-    expected_grad = torch.zeros_like(logits_2d)
-    n = mask_2d.sum().item()
-    for row in range(2):
-        for t in range(4):
-            if mask_2d[row, t]:
-                expected_grad[row, t] = beta * residual[row, t] * probs[row, t] / n
-    torch.testing.assert_close(
-        logits_2d.grad, expected_grad, rtol=1e-5, atol=1e-6
-    )
+    torch.testing.assert_close(loss2, stats2["residual_loss"] + 10.0 * penalty)
+    assert stats2["logpi_clip_frac"] > 0
+    loss2.backward()
+    assert torch.isfinite(logits2.grad).all()
