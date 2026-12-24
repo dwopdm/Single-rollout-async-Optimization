@@ -532,7 +532,7 @@
      rkl_stat = None
 --- a/areal/api/cli_args.py
 +++ b/areal/api/cli_args.py
-@@ -1574,6 +1574,70 @@
+@@ -1574,6 +1574,72 @@
          metadata={"help": "Optional RI-TBRM loss and frozen offline value baseline."},
      )
      sao_token: bool = False
@@ -550,7 +550,9 @@
 +    )
 +    sao_state_tbrm_value_updates: int = field(
 +        default=1,
-+        metadata={"help": "Number of value-only per-state TBRM passes per batch."},
++        metadata={
++            "help": "Number of value-only per-state TBRM passes per batch (0 disables)."
++        },
 +    )
 +    sao_state_tbrm_q_updates: int = field(
 +        default=1,
@@ -603,7 +605,7 @@
      ppo_n_minibatches: int = field(
          default=4, metadata={"help": "Number of minibatches for each PPO update"}
      )
-@@ -3352,6 +3416,38 @@
+@@ -3352,6 +3418,38 @@
                  raise ValueError("SAO token requires positive finite actor.kl_ctl (beta)")
              if not self.actor.use_decoupled_loss or self.actor.prox_logp_method != PROX_LOGP_METHOD_RECOMPUTE:
                  raise ValueError("SAO token requires decoupled PPO with recomputed log probabilities")
@@ -625,8 +627,8 @@
 +            if self.actor.sao_token_state_tbrm:
 +                if self.actor.sao_token_clipped_value:
 +                    raise ValueError("sao_token_state_tbrm and sao_token_clipped_value are mutually exclusive")
-+                if self.actor.sao_state_tbrm_value_updates < 1:
-+                    raise ValueError("sao_state_tbrm_value_updates must be >= 1")
++                if self.actor.sao_state_tbrm_value_updates < 0:
++                    raise ValueError("sao_state_tbrm_value_updates must be >= 0")
 +                if self.actor.sao_state_tbrm_q_updates < 1:
 +                    raise ValueError("sao_state_tbrm_q_updates must be >= 1")
 +                if not math.isfinite(self.actor.sao_state_logpi_clip_eps) or not (
