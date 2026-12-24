@@ -410,12 +410,6 @@
 +            f"{stats_prefix}_loss": float(loss.detach()),
 +            f"{stats_prefix}_residual_abs_mean": stats["residual_abs_mean"],
 +            f"{stats_prefix}_residual_mean": stats["residual_mean"],
-+            f"{stats_prefix}_future_log_prob_mean": stats[
-+                "future_log_prob_mean"
-+            ],
-+            f"{stats_prefix}_current_log_prob_mean": stats[
-+                "current_log_prob_mean"
-+            ],
 +            f"{stats_prefix}_future_log_ratio_mean": stats[
 +                "future_log_ratio_mean"
 +            ],
@@ -471,6 +465,12 @@
 +            f"{stats_prefix}_residual_loss": float(stats["residual_loss"]),
 +            f"{stats_prefix}_residual_abs_mean": stats["residual_abs_mean"],
 +            f"{stats_prefix}_residual_mean": stats["residual_mean"],
++            f"{stats_prefix}_future_log_prob_mean": stats[
++                "future_log_prob_mean"
++            ],
++            f"{stats_prefix}_current_log_prob_mean": stats[
++                "current_log_prob_mean"
++            ],
 +            f"{stats_prefix}_future_log_ratio_mean": stats[
 +                "future_log_ratio_mean"
 +            ],
